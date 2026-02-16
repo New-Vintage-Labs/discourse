@@ -20,6 +20,17 @@ RSpec.describe DiscourseSubscriptions::HooksController do
     expect(response.status).to eq 200
   end
 
+  it "rejects webhook events with invalid signatures" do
+    ::Stripe::Webhook
+      .stubs(:construct_event)
+      .raises(::Stripe::SignatureVerificationError.new("bad signature", "sig"))
+
+    post "/s/hooks.json"
+
+    expect(response.status).to eq(422)
+    expect(DiscourseSubscriptions::WebhookEvent.count).to eq(0)
+  end
+
   describe "event types" do
     let(:user) { Fabricate(:user) }
     let(:customer) do
@@ -68,8 +79,7 @@ RSpec.describe DiscourseSubscriptions::HooksController do
           customer: customer.customer_id,
           customer_email: user.email,
           invoice: "in_1P9b7iEYXaQnncSh81AQtuHD",
-          metadata: {
-          },
+          metadata: {},
           mode: "subscription",
           payment_status: "paid",
           status: "complete",
@@ -89,8 +99,7 @@ RSpec.describe DiscourseSubscriptions::HooksController do
           customer: nil,
           customer_email: user.email,
           invoice: nil,
-          metadata: {
-          },
+          metadata: {},
           mode: "subscription",
           payment_intent: "pi_3PsohkGHcn",
           payment_status: "paid",
@@ -111,8 +120,7 @@ RSpec.describe DiscourseSubscriptions::HooksController do
           customer: nil,
           customer_email: nil,
           invoice: "in_1P9b7iEYXaQnncSh81AQtuHD",
-          metadata: {
-          },
+          metadata: {},
           mode: "subscription",
           payment_status: "paid",
           status: "complete",
@@ -146,8 +154,15 @@ RSpec.describe DiscourseSubscriptions::HooksController do
     end
 
     describe "checkout.session.completed" do
+      let(:event_id) { "evt_checkout_completed" }
+
       before do
-        event = { type: "checkout.session.completed", data: checkout_session_completed_data }
+        event = {
+          id: event_id,
+          type: "checkout.session.completed",
+          data: checkout_session_completed_data,
+        }
+
         ::Stripe::Checkout::Session
           .stubs(:list_line_items)
           .with(checkout_session_completed_data[:object][:id], { limit: 1 })
@@ -178,18 +193,39 @@ RSpec.describe DiscourseSubscriptions::HooksController do
         expect(response.status).to eq 200
       end
 
-      describe "completing the subscription" do
-        it "adds the user to the group when completing the transaction" do
-          expect { post "/s/hooks.json" }.to change { user.groups.count }.by(1)
+      it "adds the user to the group when completing the transaction" do
+        expect { post "/s/hooks.json" }.to change { user.groups.count }.by(1)
+        expect(response.status).to eq 200
+      end
 
-          expect(response.status).to eq 200
-        end
+      it "is idempotent when the same event is replayed" do
+        expect { post "/s/hooks.json" }.to change { user.groups.count }.by(1)
+        expect(response.status).to eq(200)
+
+        expect { post "/s/hooks.json" }.not_to change { user.groups.count }
+        expect(response.status).to eq(200)
+
+        expect(
+          DiscourseSubscriptions::WebhookEvent.where(stripe_event_id: event_id, status: "completed").count,
+        ).to eq(1)
+        expect(
+          DiscourseSubscriptions::Subscription.where(
+            external_id: checkout_session_completed_data[:object][:subscription],
+          ).count,
+        ).to eq(1)
       end
     end
 
     describe "checkout.session.completed with bad data" do
+      let(:event_id) { "evt_checkout_bad_data" }
+
       before do
-        event = { type: "checkout.session.completed", data: checkout_session_completed_bad_data }
+        event = {
+          id: event_id,
+          type: "checkout.session.completed",
+          data: checkout_session_completed_bad_data,
+        }
+
         ::Stripe::Checkout::Session
           .stubs(:list_line_items)
           .with(checkout_session_completed_data[:object][:id], { limit: 1 })
@@ -199,18 +235,36 @@ RSpec.describe DiscourseSubscriptions::HooksController do
         ::Stripe::Customer.stubs(:create).returns(id: "cus_1234")
       end
 
-      it "is returns 422" do
+      it "returns 422" do
         post "/s/hooks.json"
         expect(response.status).to eq 422
+      end
+
+      it "retries a failed event id successfully on a subsequent delivery" do
+        post "/s/hooks.json"
+        expect(response.status).to eq(422)
+        expect(
+          DiscourseSubscriptions::WebhookEvent.find_by(stripe_event_id: event_id)&.status,
+        ).to eq("failed")
+
+        checkout_session_completed_bad_data[:object][:customer_email] = user.email
+
+        post "/s/hooks.json"
+        expect(response.status).to eq(200)
+        expect(
+          DiscourseSubscriptions::WebhookEvent.find_by(stripe_event_id: event_id)&.status,
+        ).to eq("completed")
       end
     end
 
     describe "checkout.session.completed for one-off purchase" do
       before do
         event = {
+          id: "evt_checkout_one_off",
           type: "checkout.session.completed",
           data: checkout_session_completed_data_one_off,
         }
+
         ::Stripe::Checkout::Session
           .stubs(:list_line_items)
           .with(checkout_session_completed_data[:object][:id], { limit: 1 })
@@ -220,7 +274,7 @@ RSpec.describe DiscourseSubscriptions::HooksController do
         ::Stripe::Customer.stubs(:create).returns(id: "cus_1234")
       end
 
-      it "is returns 200" do
+      it "returns 200" do
         expect { post "/s/hooks.json" }.to change { user.groups.count }.by(1)
         expect(response.status).to eq 200
       end
@@ -229,8 +283,12 @@ RSpec.describe DiscourseSubscriptions::HooksController do
     describe "checkout.session.completed with anonymous user" do
       before do
         checkout_session_completed_bad_data[:object][:customer_email] = "anonymous@example.com"
-        data = checkout_session_completed_bad_data
-        event = { type: "checkout.session.completed", data: data }
+        event = {
+          id: "evt_checkout_anon",
+          type: "checkout.session.completed",
+          data: checkout_session_completed_bad_data,
+        }
+
         ::Stripe::Checkout::Session
           .stubs(:list_line_items)
           .with(checkout_session_completed_data[:object][:id], { limit: 1 })
@@ -240,7 +298,7 @@ RSpec.describe DiscourseSubscriptions::HooksController do
         ::Stripe::Customer.stubs(:create).returns(id: "cus_1234")
       end
 
-      it "is returns 422" do
+      it "returns 422" do
         post "/s/hooks.json"
         expect(response.status).to eq 422
       end
@@ -249,8 +307,12 @@ RSpec.describe DiscourseSubscriptions::HooksController do
     describe "checkout.session.completed with no customer email" do
       before do
         checkout_session_completed_bad_data[:object][:customer_email] = nil
-        data = checkout_session_completed_bad_data
-        event = { type: "checkout.session.completed", data: data }
+        event = {
+          id: "evt_checkout_no_email",
+          type: "checkout.session.completed",
+          data: checkout_session_completed_bad_data,
+        }
+
         ::Stripe::Checkout::Session
           .stubs(:list_line_items)
           .with(checkout_session_completed_data[:object][:id], { limit: 1 })
@@ -259,16 +321,17 @@ RSpec.describe DiscourseSubscriptions::HooksController do
         ::Stripe::Webhook.stubs(:construct_event).returns(event)
       end
 
-      it "is returns 422" do
+      it "returns 422" do
         post "/s/hooks.json"
         expect(response.status).to eq 422
       end
     end
 
     describe "customer.subscription.updated" do
-      before do
-        event = { type: "customer.subscription.updated", data: event_data }
+      let(:event_id) { "evt_subscription_updated" }
 
+      before do
+        event = { id: event_id, type: "customer.subscription.updated", data: event_data }
         ::Stripe::Webhook.stubs(:construct_event).returns(event)
       end
 
@@ -277,65 +340,73 @@ RSpec.describe DiscourseSubscriptions::HooksController do
         expect(response.status).to eq 200
       end
 
-      describe "completing the subscription" do
-        it "does not add the user to the group" do
-          event_data[:object][:status] = "incomplete"
-          event_data[:previous_attributes] = { status: "incomplete" }
+      it "does not add the user to the group if status is incomplete" do
+        event_data[:object][:status] = "incomplete"
+        event_data[:previous_attributes] = { status: "incomplete" }
 
-          expect { post "/s/hooks.json" }.not_to change { user.groups.count }
+        expect { post "/s/hooks.json" }.not_to change { user.groups.count }
+        expect(response.status).to eq 200
+      end
 
-          expect(response.status).to eq 200
-        end
+      it "adds the user to the group when completing the transaction" do
+        event_data[:object][:status] = "complete"
+        event_data[:previous_attributes] = { status: "incomplete" }
 
-        it "does not add the user to the group" do
-          event_data[:object][:status] = "incomplete"
-          event_data[:previous_attributes] = { status: "something-else" }
+        expect { post "/s/hooks.json" }.to change { user.groups.count }.by(1)
+        expect(response.status).to eq 200
+      end
 
-          expect { post "/s/hooks.json" }.not_to change { user.groups.count }
+      it "adds the user to the group when status is active" do
+        event_data[:object][:status] = "active"
 
-          expect(response.status).to eq 200
-        end
+        expect { post "/s/hooks.json" }.to change { user.groups.count }.by(1)
+        expect(response.status).to eq 200
+      end
 
-        it "adds the user to the group when completing the transaction" do
-          event_data[:object][:status] = "complete"
-          event_data[:previous_attributes] = { status: "incomplete" }
+      it "is idempotent when the same event is replayed" do
+        event_data[:object][:status] = "active"
 
-          expect { post "/s/hooks.json" }.to change { user.groups.count }.by(1)
+        expect { post "/s/hooks.json" }.to change { user.groups.count }.by(1)
+        expect(response.status).to eq(200)
 
-          expect(response.status).to eq 200
-        end
-
-        it "adds the user to the group when status is active" do
-          event_data[:object][:status] = "active"
-
-          expect { post "/s/hooks.json" }.to change { user.groups.count }.by(1)
-
-          expect(response.status).to eq 200
-        end
+        expect { post "/s/hooks.json" }.not_to change { user.groups.count }
+        expect(response.status).to eq(200)
       end
     end
 
     describe "customer.subscription.deleted" do
+      let(:event_id) { "evt_subscription_deleted" }
+
       before do
-        event = { type: "customer.subscription.deleted", data: customer_subscription_deleted_data }
+        event = {
+          id: event_id,
+          type: "customer.subscription.deleted",
+          data: customer_subscription_deleted_data,
+        }
 
         ::Stripe::Webhook.stubs(:construct_event).returns(event)
-
         group.add(user)
       end
 
-      it "deletes the customer" do
+      it "updates the subscription status to canceled" do
         expect { post "/s/hooks.json" }.to change {
           DiscourseSubscriptions::Subscription.where(status: "canceled").count
-        }.by(+1)
+        }.by(1)
 
         expect(response.status).to eq 200
       end
 
       it "removes the user from the group" do
         expect { post "/s/hooks.json" }.to change { user.groups.count }.by(-1)
-
         expect(response.status).to eq 200
+      end
+
+      it "is idempotent when the same event is replayed" do
+        expect { post "/s/hooks.json" }.to change { user.groups.count }.by(-1)
+        expect(response.status).to eq(200)
+
+        expect { post "/s/hooks.json" }.not_to change { user.groups.count }
+        expect(response.status).to eq(200)
       end
     end
   end

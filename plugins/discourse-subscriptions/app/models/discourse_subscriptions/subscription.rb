@@ -3,6 +3,8 @@
 module DiscourseSubscriptions
   class Subscription < ActiveRecord::Base
     belongs_to :customer
+
+    validates :external_id, presence: true, uniqueness: true
   end
 end
 

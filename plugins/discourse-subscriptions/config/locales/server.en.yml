@@ -2,6 +2,11 @@ en:
   discourse_subscriptions:
     customer_not_found: Customer not found
     subscription_not_found: Subscription not found
+    webhook_errors:
+      event_id_not_found: Event ID not found
+      email_not_found: Email not found
+      user_not_found: User not found
+      line_item_not_found: Line item not found
     card:
       declined: Card Declined
       invalid: Card Invalid
